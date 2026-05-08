@@ -4,56 +4,30 @@ import pandas as pd
 from scipy import signal
 from scipy.io import loadmat
 from tqdm import tqdm
-import pyemd
-
-import numpy as np
-from scipy.signal import firwin, filtfilt
-
-
-def apply_fir_filter_to_leads(ecg_data, fs, cutoff=0.5, numtaps=21):
-    nyquist = 0.5 * fs
-    fir_coeff = firwin(numtaps, cutoff / nyquist)
-    filtered_ecg_data = np.zeros_like(ecg_data)
-    for i in range(ecg_data.shape[0]):  
-        filtered_ecg_data[i] = filtfilt(fir_coeff, 1.0, ecg_data[i])
-    return filtered_ecg_data
-
-
-def remove_baseline_mean_per_lead(ecg_signals):
-    corrected_signals = np.zeros_like(ecg_signals)
-    for i in range(ecg_signals.shape[0]):
-        baseline = np.mean(ecg_signals[i])
-        corrected_signals[i] = ecg_signals[i] - baseline
-    return corrected_signals
 
 
 def resample_signals(signals, original_fs, target_fs):
-    """
-    Resample the signals from original_fs to target_fs and replace outliers.
-
-    Parameters:
-    - signals: numpy array of shape (batch_size, leads, data_points)
-    - original_fs: Original sampling rate
-    - target_fs: Target sampling rate
-
-    Returns:
-    - resampled_signals: numpy array of the resampled signals
-    """
     batch_size, num_leads, _ = signals.shape
     num_original_samples = signals.shape[2]
     num_target_samples = int(num_original_samples * (target_fs / original_fs))
+
     resampled_signals = np.zeros((batch_size, num_leads, num_target_samples))
+
     for b in range(batch_size):
         for i in range(num_leads):
             resampled_signals[b, i, :] = signal.resample(
                 signals[b, i, :], num_target_samples
             )
+
     return resampled_signals
 
 
-def normalize_data(data, new_min=0, new_max=1):
+def normalize_data(data, new_min=-3, new_max=3):
     min_val = np.min(data)
     max_val = np.max(data)
+
+    if max_val == min_val:
+        return np.zeros_like(data)
 
     normalized_data = (new_max - new_min) * (data - min_val) / (
         max_val - min_val
@@ -64,48 +38,80 @@ def normalize_data(data, new_min=0, new_max=1):
 
 if __name__ == "__main__":
     data_types = ["train", "val", "test"]
-    meta_path = "./datasets/ecg_datasets/CPSC2018"
-    dataset_path = "./datasets/dataset_preprocess/CPSC2018"
-    for data_type in data_types:
 
-        file_path = os.path.join(dataset_path, f"icbeb_{data_type}.csv")
+    # 这里放 HeartLang 里的 csv 划分文件
+    meta_path = "/data3/xwt/paper/HeartLang/datasets/dataset_preprocess/CPSC2018"
+
+    # 这里放 HeartLang 里的原始 .mat 数据
+    dataset_path = "/data3/xwt/paper/HeartLang/datasets/ecg_datasets/cpsc2018"
+
+    # 最终保存到 CLEAR-HUG 项目里，方便后续微调直接读取
+    save_path = "/data3/xwt/paper/CLEAR-HUG/datasets/ecg_datasets/CPSC2018/data"
+
+    os.makedirs(save_path, exist_ok=True)
+
+    for data_type in data_types:
+        file_path = os.path.join(meta_path, f"icbeb_{data_type}.csv")
+        print(f"Reading split file: {file_path}")
+
         df = pd.read_csv(file_path)
 
         stacked_ecg_data = []
         stacked_label_data = []
+
         for idx, row in tqdm(
             df.iterrows(), total=len(df), desc=f"Processing {data_type} data"
         ):
-            data_path = os.path.join(dataset_path, 'wfdb', row["filename"] + ".mat")
-            # import pdb;pdb.set_trace()
-            # ecg_data = loadmat(data_path)['ECG'][0]][0][0][2]
-            ecg_data = loadmat(data_path)[[*loadmat(data_path)][0]]
+            data_path = os.path.join(dataset_path, row["filename"] + ".mat")
 
-            # we only keep the first 2500 points as METS and MERL did
+            if not os.path.exists(data_path):
+                raise FileNotFoundError(f"Cannot find ECG mat file: {data_path}")
+
+            mat = loadmat(data_path)
+
+            if "ECG" in mat:
+                ecg_data = mat["ECG"][0][0][2]
+            else:
+                valid_keys = [k for k in mat.keys() if not k.startswith("__")]
+                if len(valid_keys) == 0:
+                    raise KeyError(f"No valid ECG key found in {data_path}")
+                ecg_data = mat[valid_keys[0]]
+
+            # 只保留前 2500 个采样点
             ecg_data = ecg_data[:, 0:2500]
 
-            # padding to 5000 to match the pre-trained data length
+            # padding 到 5000
             ecg_data = np.pad(
-                ecg_data, ((0, 0), (0, 2500)), "constant", constant_values=0
+                ecg_data,
+                ((0, 0), (0, 2500)),
+                mode="constant",
+                constant_values=0,
             )
 
-            # normalzie the ecg data to -1 1
-            normalzied_ecg = normalize_data(ecg_data, new_min=-3, new_max=3)
+            # 归一化到 [-3, 3]
+            normalized_ecg = normalize_data(ecg_data, new_min=-3, new_max=3)
 
             label = row[7:].values
-            stacked_ecg_data.append(normalzied_ecg)
+
+            stacked_ecg_data.append(normalized_ecg)
             stacked_label_data.append(label)
+
         stacked_ecg_data = np.array(stacked_ecg_data)
         stacked_label_data = np.array(stacked_label_data)
 
+        # 从 500Hz 重采样到 100Hz
         resample_ecg_data = resample_signals(stacked_ecg_data, 500, 100)
 
-        print(resample_ecg_data.shape)
-        print(stacked_label_data.shape)
+        print(f"{data_type} data shape:", resample_ecg_data.shape)
+        print(f"{data_type} label shape:", stacked_label_data.shape)
 
-        np.save(
-            os.path.join(meta_path, f"data/{data_type}_data.npy"), resample_ecg_data
-        )
-        np.save(
-            os.path.join(meta_path, f"data/{data_type}_labels.npy"), stacked_label_data
-        )
+        data_save_file = os.path.join(save_path, f"{data_type}_data.npy")
+        label_save_file = os.path.join(save_path, f"{data_type}_labels.npy")
+
+        np.save(data_save_file, resample_ecg_data)
+        np.save(label_save_file, stacked_label_data)
+
+        print(f"Saved data to: {data_save_file}")
+        print(f"Saved labels to: {label_save_file}")
+
+    print("CPSC2018 preprocessing finished.")
